@@ -141,11 +141,19 @@ class AssemblyManifestGenerator:
         coverage: str | None,
         assembler: str,
         assembler_version: str,
-        assembly_path: Path,
+        assembly_path: (
+            Path | None
+        ),  # not necessary if flat file is provided for clone or isolate assemblies
         library: str = METAGENOME,
         min_gap_length: str | None = None,
         molecule_type: str | None = None,
         description: str | None = None,
+        agp_file: Path | None = None,
+        chromosome_list_file: Path | None = None,
+        unlocalised_contigs_file: Path | None = None,
+        flatfile_path: (
+            Path | None
+        ) = None,  # not necessary if assembly FASTA is provided for clone or isolate assemblies
     ) -> Path | None:
         """
         Generate a manifest file for submission to ENA.
@@ -164,6 +172,11 @@ class AssemblyManifestGenerator:
         :param min_gap_length: optional MINGAPLENGTH (minimum number of Ns treated as a gap).
         :param molecule_type: optional MOLECULETYPE (e.g. 'genomic DNA', 'genomic RNA', 'viral cRNA').
         :param description: optional free-text DESCRIPTION of the assembly.
+        :param agp_file: optional path to AGP file for clone or isolate assemblies at scaffold or chromosome level. When library is clone or isolate
+                        and assembly_level is scaffold or chromosome, either AGP file or MINGAPLENGTH is required.
+        :param chromosome_list_file: optional path to chromosome list file for clone or isolate assemblies at chromosome level.
+        :param unlocalised_contigs_file: optional path to unlocalised contigs file for clone or isolate assemblies at chromosome level.
+        :param flatfile_path: optional path to flat file for clone or isolate assemblies. If this is provided, FASTA is not required. If flatfile_path is provided, the manifest will include the FLATFILE field instead of FASTA.
 
         """
         runs_str = ",".join(runs)
@@ -172,24 +185,54 @@ class AssemblyManifestGenerator:
 
         logging.info(f"Writing manifest for {message_str}")
         #   sanity check assembly file provided
-        if not assembly_path.exists():
+
+        # do not input both fasta and flat file for clone or isolate assemblies
+        if assembly_path is not None and flatfile_path is not None:
             logging.error(
-                f"Assembly path {assembly_path} does not exist. Skipping manifest for {message_str}"
+                f"Provide either FASTA or flat file, not both. Skipping {message_str}."
             )
             return None
+
+        # flat files are only supported for clone or isolate assemblies
+        if flatfile_path is not None:
+            if library != CLONE_OR_ISOLATE:
+                logging.error(
+                    f"Flat files are only supported for clone or isolate assemblies. "
+                    f"Skipping {message_str}."
+                )
+                return None
+            # use flat file path when provided
+            sequence_path = flatfile_path
+        elif assembly_path is not None:
+            # use assembly path when provided
+            sequence_path = assembly_path
+        else:
+            logging.error(f"Provide either FASTA or flat file. Skipping {message_str}.")
+            return None
+        if not sequence_path.is_file():
+            logging.error(
+                f"Assembly file {sequence_path} does not exist or is not a file. "
+                f"Skipping {message_str}."
+            )
+            return None
+
         if library != METATRANSCRIPTOME and not coverage:
             logging.error(
                 f"Coverage is required for metagenome and clone or isolate assemblies. Skipping manifest for {message_str}"
             )
             return None
-        valid_extensions = (".fa.gz", ".fna.gz", ".fasta.gz")
-        if not str(assembly_path).endswith(valid_extensions):
+
+        valid_fasta_extensions = (".fa.gz", ".fna.gz", ".fasta.gz")
+        if assembly_path is not None and not str(assembly_path).endswith(
+            valid_fasta_extensions
+        ):
             logging.error(
-                f"Assembly file {assembly_path} is either not fasta format or not compressed for "
-                f"{message_str}."
+                f"Assembly file {assembly_path} is either not FASTA format or not "
+                f"compressed for {message_str}."
             )
             return None
-        assembly_md5 = get_md5(assembly_path)
+
+        assembly_md5 = get_md5(sequence_path)
         assembly_alias = create_assembly_alias(assembly_md5, runs, sample, self.test)
         assembler = f"{assembler} v{assembler_version}"
         assembly_type = (
@@ -216,7 +259,8 @@ class AssemblyManifestGenerator:
             ("ASSEMBLY_TYPE", assembly_type),
             ("PROGRAM", assembler),
             ("PLATFORM", sequencer_str),
-            ("FASTA", assembly_path),
+            # use flat file if provided, otherwise use FASTA
+            ("FLATFILE", flatfile_path) if flatfile_path else ("FASTA", assembly_path),
         ]
         # COVERAGE is only applicable to metagenome and clone or isolate assemblies
         if library != METATRANSCRIPTOME:
@@ -227,6 +271,15 @@ class AssemblyManifestGenerator:
         values.extend([("MINGAPLENGTH", min_gap_length)] if min_gap_length else [])
         values.extend([("MOLECULETYPE", molecule_type)] if molecule_type else [])
         values.extend([("DESCRIPTION", description)] if description else [])
+        values.extend([("AGP", agp_file)] if agp_file else [])
+        values.extend(
+            [("CHROMOSOME_LIST", chromosome_list_file)] if chromosome_list_file else []
+        )
+        values.extend(
+            [("UNLOCALISED_LIST", unlocalised_contigs_file)]
+            if unlocalised_contigs_file
+            else []
+        )
 
         if self.text_manifest:
             self._write_text_manifest(manifest_path, values)
@@ -246,9 +299,15 @@ class AssemblyManifestGenerator:
     def _write_json_manifest(manifest_path: Path, values: list[tuple]) -> None:
         """
         Write a JSON webin-cli manifest.
-        Field names are lowercased; file fields (FASTA) are written as {"value": <path>}.
+        Field names are lowercased; file fields (FASTA, AGP, CHROMOSOME_LIST, UNLOCALISED_LIST, FLATFILE) are written as {"value": <path>}.
         """
-        file_fields = {"FASTA"}
+        file_fields = {
+            "FASTA",
+            "AGP",
+            "CHROMOSOME_LIST",
+            "UNLOCALISED_LIST",
+            "FLATFILE",
+        }
         manifest = {}
         for k, v in values:
             manifest[k.lower()] = {"value": str(v)} if k in file_fields else str(v)
@@ -319,6 +378,100 @@ class AssemblyManifestGenerator:
                 )
                 continue
 
+            assembly_level = (
+                (row.get("assembly_level") or "").strip().lower()
+            )  # this is needed if library is clone or isolate to check provided files depending on the level (contig, scaffold, chromosome)
+            agp = (
+                row.get("AGP") or ""
+            ).strip()  # agp file is needed for clone or isolate assemblies at scaffold or chromosome level
+            chromosome_list = (
+                row.get("CHROMOSOME_LIST") or ""
+            ).strip()  # chromosome list file is needed for clone or isolate assemblies at chromosome level
+            unlocalised_list = (
+                row.get("UNLOCALISED_LIST") or ""
+            ).strip()  # unlocalised contigs list file is optional for clone or isolate assemblies at chromosome level
+            min_gap_length = (
+                row.get("MinGapLength") or ""
+            ).strip()  # for scaffold or chromosome level, either AGP file or MinGapLength is required for clone or isolate assemblies
+
+            # set assembly_level default to contig for clone or isolate assemblies if not provided, and ignore assembly_level if provided for metagenome or metatranscriptome assemblies
+            if library == CLONE_OR_ISOLATE:
+                assembly_level = assembly_level or "contig"
+            elif assembly_level:
+                logging.warning(
+                    f"Assembly level is not applicable to sample {sample_accession}. Ignoring it."
+                )
+                assembly_level = ""
+
+            # validate providedassembly_level
+            if library == CLONE_OR_ISOLATE and assembly_level not in (
+                "contig",
+                "scaffold",
+                "chromosome",
+            ):
+                logging.error(
+                    f"Invalid assembly level '{assembly_level}' for sample {sample_accession}. Skipping."
+                )
+                continue
+
+            # agp, chromosome and unlocalised files are not applicable for metagenome or metatranscriptome assemblies
+            if library != CLONE_OR_ISOLATE and (
+                agp or chromosome_list or unlocalised_list
+            ):
+                logging.error(
+                    f"AGP and list files are only supported for clone or isolate "
+                    f"assemblies. Skipping sample {sample_accession}."
+                )
+                continue
+
+            # agp, chromosome and unlocalised files are not applicable for contig level assemblies
+            if assembly_level == "contig" and (
+                agp or chromosome_list or unlocalised_list
+            ):
+                logging.error(
+                    f"AGP and list files are not applicable at contig level. "
+                    f"Skipping sample {sample_accession}."
+                )
+                continue
+
+            # scaffold and chromosome lists are not applicable for scaffold level assemblies
+            if assembly_level == "scaffold" and (chromosome_list or unlocalised_list):
+                logging.error(
+                    f"Chromosome and unlocalised lists are not applicable at "
+                    f"scaffold level. Skipping sample {sample_accession}."
+                )
+                continue
+
+            # for scaffold or chromosome level, either AGP file or MinGapLength is required for clone or isolate assemblies
+            if assembly_level in ("scaffold", "chromosome") and not (
+                agp or min_gap_length
+            ):
+                logging.error(
+                    f"AGP or MinGapLength is required for sample {sample_accession}. Skipping."
+                )
+                continue
+
+            # a chromosome list is required for chromosome level assemblies
+            if assembly_level == "chromosome" and not chromosome_list:
+                logging.error(
+                    f"A chromosome list is required for sample {sample_accession}. Skipping."
+                )
+                continue
+
+            # check if the provided files exist and are regular files
+            invalid_files = [
+                path
+                for path in (agp, chromosome_list, unlocalised_list)
+                if path and not Path(path).is_file()
+            ]
+            if invalid_files:
+                logging.error(
+                    f"Files not found or not regular files for sample "
+                    f"{sample_accession}: {invalid_files}. Skipping."
+                )
+                continue
+            fasta = (row.get("Filepath") or "").strip()
+            flatfile = (row.get("FlatFile") or "").strip()
             runs_list = row["Runs"].split(",") if row["Runs"] else []
             manifest_path = self.generate_manifest(
                 runs_list,
@@ -327,11 +480,17 @@ class AssemblyManifestGenerator:
                 (row.get("Coverage") or "").strip(),
                 row["Assembler"],
                 row["Version"],
-                Path(row["Filepath"]),
+                Path(fasta) if fasta else None,
                 library=library,
-                min_gap_length=(row.get("MinGapLength") or "").strip(),
+                min_gap_length=min_gap_length,
                 molecule_type=(row.get("MoleculeType") or "").strip(),
                 description=(row.get("Description") or "").strip(),
+                agp_file=Path(agp) if agp else None,
+                chromosome_list_file=Path(chromosome_list) if chromosome_list else None,
+                unlocalised_contigs_file=(
+                    Path(unlocalised_list) if unlocalised_list else None
+                ),
+                flatfile_path=Path(flatfile) if flatfile else None,
             )
             if manifest_path:
                 manifest_paths.append(manifest_path)
